@@ -1,0 +1,218 @@
+---
+title: "Redes Neuronales - Cars Dataset"
+author: "Luis Pedro Lira"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Introducción
+
+Se construyen dos modelos de redes neuronales sobre el dataset `cars.csv`:
+
+1. **Regresión**: predecir el precio numérico del vehículo.
+2. **Clasificación**: predecir si el precio es "Bajo", "Medio" o "Alto".
+
+Variables usadas: `price`, `horsepower`, `curb_weight`, `engine_size`, `fuel_type` (categórica) y `body_style` (categórica).
+
+---
+
+## 1. Carga y preprocesamiento
+
+```{r carga}
+library(nnet)
+library(caret)
+library(dplyr)
+
+set.seed(42)
+
+df <- read.csv("cars.csv", na.strings = c("NA", "?", ""))
+
+# Seleccionar variables relevantes y eliminar filas con NA
+df <- df %>%
+  select(price, horsepower, curb_weight, engine_size, fuel_type, body_style) %>%
+  na.omit() %>%
+  mutate(
+    horsepower  = as.numeric(horsepower),
+    price       = as.numeric(price),
+    fuel_type   = as.factor(fuel_type),
+    body_style  = as.factor(body_style)
+  )
+
+cat("Dimensiones del dataset limpio:", nrow(df), "filas,", ncol(df), "columnas\n")
+summary(df$price)
+```
+
+Las variables `fuel_type` y `body_style` aportan información categórica del vehículo. Se eliminaron filas con valores faltantes para garantizar datos completos.
+
+---
+
+## 2. Modelo de Regresión (precio numérico)
+
+### 2.1 Preparación
+
+```{r prep_reg}
+# Crear dummies para variables categóricas
+dummies <- dummyVars(price ~ ., data = df)
+X <- predict(dummies, df)
+y <- df$price
+
+# Normalizar predictores y target a [0,1]
+preProc <- preProcess(X, method = c("range"))
+X_norm  <- predict(preProc, X)
+y_norm  <- (y - min(y)) / (max(y) - min(y))
+
+data_reg <- data.frame(X_norm, price = y_norm)
+
+idx   <- createDataPartition(data_reg$price, p = 0.8, list = FALSE)
+train_reg <- data_reg[idx, ]
+test_reg  <- data_reg[-idx, ]
+```
+
+### 2.2 Tuneo de hiperparámetros (tamaño de capa oculta y decay)
+
+```{r tune_reg}
+grid_reg <- expand.grid(size = c(3, 5, 8), decay = c(0, 0.01, 0.1))
+
+ctrl <- trainControl(method = "cv", number = 5)
+
+set.seed(42)
+model_reg <- train(
+  price ~ ., data = train_reg,
+  method    = "nnet",
+  tuneGrid  = grid_reg,
+  trControl = ctrl,
+  linout    = TRUE,   # salida lineal para regresión
+  trace     = FALSE,
+  maxit     = 200
+)
+
+print(model_reg)
+plot(model_reg, main = "Tuneo Regresión: RMSE por hiperparámetros")
+```
+
+La validación cruzada de 5 folds evaluó 9 combinaciones. Se muestra el RMSE normalizado para cada combinación de `size` (neuronas en capa oculta) y `decay` (regularización L2). El modelo con menor RMSE se selecciona automáticamente.
+
+### 2.3 Evaluación en test
+
+```{r eval_reg}
+pred_norm <- predict(model_reg, test_reg)
+
+# Desnormalizar
+pred_price <- pred_norm * (max(y) - min(y)) + min(y)
+real_price <- test_reg$price * (max(y) - min(y)) + min(y)
+
+rmse_reg <- sqrt(mean((pred_price - real_price)^2))
+mae_reg  <- mean(abs(pred_price - real_price))
+r2_reg   <- cor(pred_price, real_price)^2
+
+cat("RMSE:", round(rmse_reg, 0), "\n")
+cat("MAE :", round(mae_reg, 0), "\n")
+cat("R²  :", round(r2_reg, 3), "\n")
+
+plot(real_price, pred_price,
+     xlab = "Precio real", ylab = "Precio predicho",
+     main = paste0("Regresión NN  (R² = ", round(r2_reg, 3), ")"),
+     pch = 16, col = "steelblue")
+abline(0, 1, col = "red", lwd = 2)
+```
+
+**Interpretación regresión:** Un R² cercano a 1 indica buena capacidad predictiva. El RMSE y MAE están en dólares; valores bajos respecto al rango de precios (≈6k–45k) indican buen ajuste. La línea roja representa predicción perfecta.
+
+---
+
+## 3. Modelo de Clasificación (precio bajo/medio/alto)
+
+### 3.1 Crear variable objetivo
+
+```{r prep_clf}
+cuartiles <- quantile(df$price, probs = c(1/3, 2/3))
+
+df$precio_cat <- cut(df$price,
+                     breaks = c(-Inf, cuartiles[1], cuartiles[2], Inf),
+                     labels = c("Bajo", "Medio", "Alto"))
+
+cat("Distribución de clases:\n")
+print(table(df$precio_cat))
+```
+
+Los tercios del precio dividen las observaciones en tres clases balanceadas.
+
+### 3.2 Preparación
+
+```{r prep_clf2}
+dummies2 <- dummyVars(price ~ fuel_type + body_style + horsepower + curb_weight + engine_size,
+                      data = df)
+X2 <- predict(dummies2, df)
+
+preProc2 <- preProcess(X2, method = c("range"))
+X2_norm  <- predict(preProc2, X2)
+
+data_clf <- data.frame(X2_norm, precio_cat = df$precio_cat)
+
+idx2       <- createDataPartition(data_clf$precio_cat, p = 0.8, list = FALSE)
+train_clf  <- data_clf[idx2, ]
+test_clf   <- data_clf[-idx2, ]
+```
+
+### 3.3 Tuneo de hiperparámetros
+
+```{r tune_clf}
+grid_clf <- expand.grid(size = c(3, 5, 8), decay = c(0, 0.01, 0.1))
+
+ctrl_clf <- trainControl(method = "cv", number = 5,
+                         classProbs = TRUE,
+                         summaryFunction = multiClassSummary)
+
+set.seed(42)
+model_clf <- train(
+  precio_cat ~ ., data = train_clf,
+  method    = "nnet",
+  tuneGrid  = grid_clf,
+  trControl = ctrl_clf,
+  trace     = FALSE,
+  maxit     = 200
+)
+
+print(model_clf)
+plot(model_clf, main = "Tuneo Clasificación: Accuracy por hiperparámetros")
+```
+
+### 3.4 Evaluación en test
+
+```{r eval_clf}
+pred_clf <- predict(model_clf, test_clf)
+cm       <- confusionMatrix(pred_clf, test_clf$precio_cat)
+print(cm)
+```
+
+**Interpretación clasificación:** La matriz de confusión muestra cuántos vehículos se clasificaron correctamente en cada categoría de precio. El Accuracy global indica el % de predicciones correctas. Valores de Kappa > 0.6 indican buena concordancia más allá del azar.
+
+---
+
+## 4. Selección del mejor modelo
+
+```{r seleccion}
+cat("=== Regresión ===\n")
+cat("Mejores hiperparámetros:", "\n")
+print(model_reg$bestTune)
+cat("RMSE en test:", round(rmse_reg, 0), "| R²:", round(r2_reg, 3), "\n\n")
+
+cat("=== Clasificación ===\n")
+cat("Mejores hiperparámetros:\n")
+print(model_clf$bestTune)
+cat("Accuracy en test:", round(cm$overall["Accuracy"], 3), "\n")
+```
+
+**Conclusión:** Ambos modelos fueron entrenados con validación cruzada de 5 folds para seleccionar automáticamente los mejores hiperparámetros (`size` y `decay`).
+
+- El modelo de **regresión** es útil cuando se necesita estimar el precio exacto.
+- El modelo de **clasificación** es útil cuando basta con saber si un vehículo es económico, de precio medio o caro, siendo más robusto ante valores atípicos de precio.
+
+La elección entre ambos depende del objetivo: predicción numérica precisa (regresión) vs. categorización interpretable (clasificación).
+```
